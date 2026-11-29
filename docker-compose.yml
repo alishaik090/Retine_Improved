@@ -3,6 +3,6 @@ services:
     build: .
     env_file: .env
     ports:
-      - "${PORT:-8000}:8000"
+      - "${HOST_PORT:-8000}:8000"
     volumes:
       - ./app/model/weights:/service/app/model/weights:ro

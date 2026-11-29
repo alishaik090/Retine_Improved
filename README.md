@@ -1,76 +1,91 @@
-# Retina Inference Service
+# Retinal vessel-segmentation inference service
 
-An API-only, deployable service for the existing retinal vessel-segmentation checkpoint. It contains no UI, HTML, Streamlit application, dashboard, static site, or client-side visualization.
+A deployable FastAPI service for a retinal vessel-segmentation checkpoint. It is an API only: it does not include a UI, disease classifier, dashboard, or clinical decision support.
 
-> Research use only. Output is not a diagnosis or a clinical decision.
+> Research use only. A vessel mask is not a diagnosis, triage result, or treatment recommendation.
 
-## What is preserved
+## Improvements in this release
 
-- The trained checkpoint architecture and its inference preprocessing: RGB decoding, `cv2.INTER_AREA` resize, `/255` tensor scaling, ImageNet normalization inside the saved `ResNet18UNet`, sigmoid, and binary thresholding.
-- The saved 256px DRIVE evaluation protocol and FOV-aware metrics in `evaluation/segmentation_metrics.json`.
-- The recorded held-out result: Dice `0.7217`, IoU `0.5646`, precision `0.7541`, recall `0.6957`, specificity `0.9652`, and pixel accuracy `0.9277`.
+- Loads checkpoints with PyTorch's `weights_only=True` mode and reports invalid, truncated, and Git LFS pointer files as a degraded service instead of crashing at startup.
+- Returns HTTP `503` from `/health` when weights are unavailable, so a container orchestrator does not route traffic to an unready service.
+- Streams uploads under a byte limit, checks image dimensions before decoding, performs actual image decoding rather than trusting `Content-Type`, and supports an optional `X-API-Key`.
+- Moves CPU/GPU inference off the async event loop, assigns every request an `X-Request-ID`, and logs request latency.
+- Serves the mask at the original image dimensions. It estimates the retinal field of view so the reported vessel fraction and mean vessel probability do not include a black fundus border.
+- Stores a selected threshold in new checkpoints. Legacy checkpoints retain a logged fallback to `evaluation/segmentation_metrics.json`.
+- Adds FOV-aware clDice and ROC-AUC to offline verification, test coverage for malformed/oversized images, and GitHub Actions quality checks.
 
-The checkpoint is intentionally not committed. Put the existing `vessel_unet_best.pt` in `app/model/weights/`, or set an absolute `MODEL_PATH` in `.env`.
-The detailed [model card](docs/MODEL_CARD.md) remains with the service.
+## Requirements and model assets
 
-## Layout
+The DRIVE data are deliberately not included. Obtain the checkpoint from your organisation's controlled release store or Git LFS, verify its SHA-256 checksum, and either place it at `app/model/weights/vessel_unet_best.pt` or set an absolute `MODEL_PATH`.
 
-```text
-app/
-  api/           # /health and /predict routes plus schemas
-  config/        # environment settings
-  inference/     # unchanged preprocessing, thresholding, mask encoding
-  model/         # checkpoint-compatible architectures and single-load loader
-  utils/         # logging
-evaluation/      # metrics and offline DRIVE verification
-main.py          # ASGI application
-```
+A clone without its LFS assets may contain a small text pointer instead of a usable `.pt` checkpoint. This release handles that safely, but it cannot make predictions until a real checkpoint is present.
 
 ## Run locally
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 Copy-Item .env.example .env
-# Place app\model\weights\vessel_unet_best.pt, or update MODEL_PATH in .env
+# Add the trusted checkpoint or update MODEL_PATH in .env.
 uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-`GET /health` returns `{"status":"healthy","model":"loaded"}` only after a compatible checkpoint is loaded. With no checkpoint it returns a non-crashing `degraded` status and explanatory detail.
+`GET /health` reports `200` only when the model has loaded. With no checkpoint it returns `503` and a `degraded` status without crashing the process. It is intentionally left unauthenticated for readiness probes; protect the deployment network as appropriate.
 
 ## API
 
-### `POST /predict`
+### `POST /v1/predict`
 
-Send `multipart/form-data` with one `image` field (JPEG, PNG, TIFF, BMP, or WebP; default maximum 20 MB). The service never reloads weights per request.
+Send one multipart `image` field. PNG, JPEG, TIFF, BMP, and WebP are accepted after their contents successfully decode. The default limits are 20 MB and 40 million pixels; configure `MAX_UPLOAD_MB` and `MAX_IMAGE_PIXELS` to suit the deployment.
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8000/v1/predict `
+  -H "X-API-Key: change-me" `
+  -F "image=@C:\images\fundus.png"
+```
+
+When `API_KEY` is set, `X-API-Key` is required. Keep the secret in deployment secret storage, never in the repository.
 
 ```json
 {
-  "prediction": "retinal_vessel_segmentation",
-  "confidence": 0.42,
-  "segmentation_mask": "base64 PNG",
-  "processing_time": "0.430 sec",
+  "mean_vessel_probability": 0.42,
+  "segmentation_mask": "base64-encoded PNG at the source image size",
+  "processing_time_ms": 430.0,
   "model_name": "ResNet18UNet",
   "threshold": 0.65,
-  "vessel_pixel_fraction": 0.18
+  "vessel_pixel_fraction": 0.18,
+  "image_width": 565,
+  "image_height": 584
 }
 ```
 
-`confidence` is the mean vessel probability, not a calibrated disease confidence. `segmentation_mask` is a PNG encoded as base64.
+`mean_vessel_probability` is the FOV-restricted mean output probability. It is not a calibrated confidence score or a disease probability. `segmentation_mask` is a binary PNG encoded as base64 and can be overlaid directly on the submitted image dimensions.
 
-## Verify saved metrics without retraining
+Set `ENABLE_TEST_TIME_AUGMENTATION=true` to average the original and horizontally flipped predictions. This can modestly improve robustness but roughly doubles inference latency; validate it for the specific checkpoint before enabling it in production.
 
-Provide the original labelled DRIVE training directory and the existing checkpoint:
+### Generate a visual overlay
+
+The repository does not ship a patient image as a documentation sample. Once a trusted checkpoint is configured, generate a real overlay for an image you are authorised to use:
+
+```powershell
+python scripts\generate_prediction_overlay.py C:\images\fundus.png output\fundus_overlay.png
+```
+
+The output preserves the input dimensions, with predicted vessel pixels shown in green. Do not put patient images or generated overlays in version control.
+
+## Offline evaluation
+
+The saved `evaluation/segmentation_metrics.json` reports Dice `0.7217` from only four held-out DRIVE images; it is not a credible clinical benchmark. Verify an available checkpoint and labelled DRIVE training directory without changing any weights:
 
 ```powershell
 python -m evaluation.verify_segmentation `
-  --model-path C:\path\to\vessel_unet_best.pt `
-  --drive-dir C:\path\to\DRIVE `
+  --model-path C:\models\vessel_unet_best.pt `
+  --drive-dir C:\data\DRIVE `
   --metrics-path evaluation\segmentation_metrics.json
 ```
 
-This re-runs inference only on the preserved held-out IDs and prints Dice, IoU, and related metrics. It does not train or alter weights.
+The verification command reports Dice, IoU, precision, recall, specificity, pixel accuracy, clDice, and ROC-AUC. A future retraining run should use pre-declared patient-independent folds (preferably five-fold cross-validation), report mean plus standard deviation, train at 512px or full-resolution patches with fundus-appropriate augmentation, and select its threshold only on validation data. Training code and labelled data are not included in this inference-only delivery, so the model card deliberately does not claim that they are.
 
 ## Docker
 
@@ -79,8 +94,14 @@ Copy-Item .env.example .env
 docker compose up --build
 ```
 
-Mount or copy the checkpoint into `app/model/weights/` before deployment. For production, place the service behind HTTPS and add authentication, request-rate controls, audit logging, retention policies, and service-specific clinical governance.
+The image installs CPU-oriented PyTorch wheels, excludes `.env`, `.git`, model weights, and data with `.dockerignore`, and runs as an unprivileged user. It always listens on container port `8000`; `HOST_PORT` controls only the host-side mapping. Mount the trusted checkpoint read-only at `./app/model/weights` or set `MODEL_PATH` to a read-only mounted location.
 
-## Integration
+## Quality checks
 
-This service is intended to be called by the separate Multi-Organ Medical Platform via `POST /predict`. The platform should treat unavailable health as a non-routable dependency and display the service response without inventing a medical result.
+```powershell
+ruff check .
+mypy app evaluation main.py
+pytest -q
+```
+
+The included GitHub Actions workflow runs the same lint, type, and test checks on pushes and pull requests.

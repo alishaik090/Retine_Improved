@@ -13,7 +13,7 @@ from PIL import Image
 from app.inference.postprocessing import threshold_mask
 from app.inference.preprocessing import image_to_tensor
 from app.model import load_segmentation_model
-from evaluation.metrics import binary_metrics, mean_metrics
+from evaluation.metrics import binary_metrics, mean_metrics, roc_auc
 
 
 def _case_paths(drive_dir: Path, case_id: str) -> tuple[Path, Path, Path]:
@@ -46,6 +46,7 @@ def main() -> None:
         truth = cv2.resize(np.asarray(Image.open(mask_path).convert("L")), (loaded.image_size, loaded.image_size), interpolation=cv2.INTER_NEAREST) > 127
         valid = cv2.resize(np.asarray(Image.open(field_path).convert("L")), (loaded.image_size, loaded.image_size), interpolation=cv2.INTER_NEAREST) > 127
         row = binary_metrics(truth, threshold_mask(probability, threshold), valid)
+        row["auc_roc"] = roc_auc(truth, probability, valid)
         row["id"] = case_id
         rows.append(row)
     aggregate = mean_metrics([{key: value for key, value in row.items() if key != "id"} for row in rows])

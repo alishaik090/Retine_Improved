@@ -1,48 +1,31 @@
-# Model card and delivery status
+# Model card: retinal vessel segmentation
 
-## Scope
+## Intended use
 
-This package combines the two requested notebook workflows into one local application:
+This service accepts a retinal fundus image and returns a binary vessel-segmentation mask from a compatible ResNet18 U-Net or compact U-Net checkpoint. It is a research and engineering component only. It must not be used for diagnosis, screening, triage, treatment decisions, or any unsupervised clinical workflow.
 
-- **Vessel segmentation:** a trained ResNet-18 U-Net producing a binary retinal-vessel mask.
-- **Disease classification:** an EfficientNet-B0 training/inference/XAI implementation for AMD (`A`), diabetic retinopathy (`D`), glaucoma (`G`), and normal (`N`).
+## What is delivered
 
-The application explicitly separates these tasks. A vessel mask is not a disease diagnosis.
+- A FastAPI inference service, checkpoint-compatible model definitions, preprocessing, postprocessing, structured logs, container configuration, and offline metric verification.
+- No disease classifier, EfficientNet model, UI, training script, local `artifacts/` directory, or DRIVE dataset.
+- Model weights are excluded from ordinary source control and may arrive through Git LFS or a controlled release. A clone that lacks its LFS assets has only a small text pointer, which is not a usable checkpoint. Verify the checkpoint's SHA-256 before use.
 
-## Data audit
+## Input and output
 
-The provided `archive (6).zip` expands to DRIVE images and masks only:
+Inputs are decoded as RGB images, resized with `cv2.INTER_AREA` to the checkpoint's recorded training size, scaled to `[0, 1]`, and normalized inside the ResNet model. The endpoint returns a base64 PNG vessel mask restored to the input width and height. Vessel fraction and mean vessel probability are computed over an estimated retinal field of view, excluding a black background border where detected.
 
-- 20 training images with first manual vessel annotations.
-- 20 DRIVE test images with field-of-view masks, **not** vessel ground truth.
-- No `A`, `D`, `G`, `N` disease classes and no FIVES classification images.
+The endpoint's `mean_vessel_probability` is an average segmentation score, not a calibrated confidence or disease likelihood.
 
-The original classification notebook documents FIVES class labels and expects folders on `D:\Data\fundus`; those files are not present in this delivery. The original segmentation notebook refers to Kaggle paths and uses its test set again for validation. Neither machine-specific paths nor that data leakage are used here.
+## Known evidence and limitations
 
-## Trained segmentation checkpoint
+The inherited evaluation JSON records Dice `0.7217`, IoU `0.5646`, precision `0.7541`, recall `0.6957`, specificity `0.9652`, and pixel accuracy `0.9277`. Those values come from a deterministic 60/20/20 split of only the 20 manually labelled DRIVE training images, with four held-out images. The threshold was selected on four validation images. This is a highly uncertain internal result, not the hidden DRIVE benchmark and not evidence of clinical performance.
 
-`artifacts/models/vessel_unet_best.pt` was trained from the supplied labelled DRIVE training images using a deterministic 60/20/20 split. The ResNet-18 encoder begins with official ImageNet weights and was fine-tuned with a Dice+BCE objective.
+Retinal images have varying cameras, resolutions, disease characteristics, field-of-view shapes, ethnicities, and acquisition artefacts. No external validation, subgroup analysis, calibration study, clinical study, or regulatory evaluation is supplied. The inference service cannot compensate for a model trained on insufficient or mismatched data.
 
-The checkpoint and DRIVE data are local-only and are not included in this Git repository. The metrics below document the latest measured local run; reproduce it after placing the dataset under `data/raw/DRIVE` and running the training script. It uses 256×256 inputs, field-of-view-masked loss and evaluation, and a threshold selected on validation only.
+## Recommended next experiment
 
-| Held-out metric | Measured value |
-|---|---:|
-| Dice | **0.7217** |
-| IoU | 0.5646 |
-| Precision | 0.7541 |
-| Recall | 0.6957 |
-| Specificity | 0.9652 |
-| Pixel accuracy | 0.9277 |
+Use only appropriately licensed datasets and pre-register a split protocol. Train and evaluate five patient-independent folds over the labelled images, report mean and standard deviation for Dice, IoU, ROC-AUC, and clDice, and reserve an untouched external test dataset. Use 512px or full-resolution patches, fundus-appropriate flips/rotations/brightness/contrast augmentation, and verify whether green-channel CLAHE improves validation metrics. Store the chosen threshold, architecture, image size, data provenance, and training version inside the checkpoint.
 
-The exact split IDs, threshold, per-image scores, and configuration are in `artifacts/reports/segmentation_metrics.json`. `segmentation_qualitative_test_samples.png` is visual QA of those same held-out samples.
+## Operational safeguards
 
-## Important limitation
-
-The requested **Dice ≥ 0.80 has not been reached** on the supplied data under the non-leaking protocol. This FOV-restricted score must not be compared directly with the earlier full-frame score. This package does not select its threshold on the test set or report pixel accuracy as Dice. A stronger attempt at the target needs more labelled vessel images (for example, a suitable licensed retinal-vessel dataset), a predeclared validation/test protocol, and preferably GPU training.
-
-The classifier has **not** been trained or tested because its required labelled disease dataset was not provided. Its API/UI status is intentionally `unavailable` and it emits no disease prediction until a valid `data/classification/{train,val,test}/{A,D,G,N}` dataset is supplied and the documented training/evaluation commands run.
-
-## Safe use
-
-Outputs are research/demo artifacts only. They are not validated for clinical care, triage, diagnosis, or treatment and must not replace assessment by a qualified clinician.
-
+Only use checkpoints from a trusted release location with a SHA-256 checksum. The loader uses `weights_only=True`, rejects invalid checkpoint structures, and leaves the service unhealthy on load failure. Deploy behind TLS, restrict the network, set `API_KEY`, rate-limit at the gateway, keep images out of logs, and define retention, consent, and incident-response policies before handling real images.
